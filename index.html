@@ -31,7 +31,7 @@ header::after{content:"";position:absolute;z-index:-1;inset:0;pointer-events:non
 <header><div class="wrap top"><div><h1>Teacher Vocabulary Trainer</h1><p id="library-count">Teacher recruitment exam practice</p><button id="change-major" class="major-switch" aria-label="Change teaching major">Choose major</button><span id="wallet-balance" class="wallet-balance" aria-live="polite">🪙 0 coins</span><div id="google-account" class="account-panel" hidden>
 <button type="button" id="google-sign-in" class="major-switch" disabled>Sign in with Google</button>
 <button type="button" id="google-sign-out" class="major-switch" hidden>Sign out</button>
-<span id="google-account-status" class="account-status" role="status">Checking sign-in…</span>
+<button type="button" id="google-sync" class="major-switch" hidden>Sync now</button><button type="button" id="google-import" class="major-switch" hidden>Copy this browser's progress</button><span id="google-account-status" class="account-status" role="status">Checking sign-in…</span>
 </div></div>
 <nav aria-label="Practice modes"><button id="mode-flash" aria-pressed="true">Flashcards</button><button id="mode-quiz" aria-pressed="false">Quiz</button><button id="mode-history" aria-pressed="false">History</button><button id="mode-shop" aria-pressed="false">Egg Shop</button><button id="mode-bag" aria-pressed="false">Bag</button></nav></div></header>
 <dialog id="major-dialog" class="major-dialog panel stack" aria-labelledby="major-title">
@@ -134,12 +134,15 @@ function switchMode(mode) {
   }
   if (mode === "history") renderHistory();
   if (mode === "shop" || mode === "bag") refreshWallet();
+  if (cloudAccount && (mode === "history" || mode === "shop" || mode === "bag")) void loadCloudProgress();
 }
 get("mode-flash").onclick = () => switchMode("flash");
 get("mode-quiz").onclick = () => switchMode("quiz");
 get("mode-history").onclick = () => switchMode("history");
 get("mode-shop").onclick = () => switchMode("shop");
 get("mode-bag").onclick = () => switchMode("bag");
+let cloudAccount = null;
+let accountBusy = false;
 const walletKey = "teacher-vocabulary-game.wallet.v1";
 const eggPrice = 10;
 const dailyCoinLimit = 10;
@@ -148,17 +151,18 @@ function localDayKey() {
   return [now.getFullYear(), String(now.getMonth() + 1).padStart(2, "0"),
     String(now.getDate()).padStart(2, "0")].join("-");
 }
+function addDailyCoins(latest, requested, day = localDayKey()) {
+  const earnedByDay = latest.earnedByDay ??= {};
+  const alreadyEarned = earnedByDay[day] ?? 0;
+  const earned = Math.min(requested, dailyCoinLimit - alreadyEarned);
+  earnedByDay[day] = alreadyEarned + earned;
+  latest.coins += earned;
+  return {earned, capped: earned < requested, error: false};
+}
 function coinGrant(requested) {
-  let earned = 0;
-  const saved = updateWallet(latest => {
-    const today = localDayKey();
-    const earnedByDay = latest.earnedByDay ??= {};
-    const alreadyEarned = earnedByDay[today] ?? 0;
-    earned = Math.min(requested, dailyCoinLimit - alreadyEarned);
-    earnedByDay[today] = alreadyEarned + earned;
-    latest.coins += earned;
-  });
-  return {earned: saved ? earned : 0, capped: saved && earned < requested, error: !saved};
+  let reward;
+  const saved = updateWallet(latest => { reward = addDailyCoins(latest, requested); });
+  return saved ? reward : {earned: 0, capped: false, error: true};
 }
 
 const kittens = ["Ginger Tabby", "Black Kitten", "Snowy White", "Blue Grey", "Calico", "Brown Tabby", "Siamese", "Tuxedo", "Fluffy Persian", "Orange and White"];
@@ -188,6 +192,7 @@ function readWallet() {
 let wallet = emptyWallet();
 let walletAvailable = true;
 function refreshWallet() {
+  if (cloudAccount) { renderWallet(); return; }
   try { wallet = readWallet(); walletAvailable = true; }
   catch { walletAvailable = false; }
   renderWallet();
@@ -212,8 +217,8 @@ function renderWallet() {
   set("wallet-balance", "🪙 " + coinLabel(wallet.coins));
   const todayCoins = wallet.earnedByDay?.[localDayKey()] ?? 0;
   set("daily-coins", todayCoins + " / " + dailyCoinLimit + " coins earned today");
-  get("buy-egg").disabled = !walletAvailable || wallet.coins < eggPrice;
-  get("hatch-egg").disabled = !walletAvailable || wallet.eggs < 1;
+  get("buy-egg").disabled = !walletAvailable || accountBusy || (cloudAccount && !cloudAccount.progress) || wallet.coins < eggPrice;
+  get("hatch-egg").disabled = !walletAvailable || accountBusy || (cloudAccount && !cloudAccount.progress) || wallet.eggs < 1;
   const storageMessage = "This browser could not save your coins or collection.";
   const shopMessage = wallet.coins < eggPrice ? "You need " + coinLabel(eggPrice - wallet.coins) + " more." :
     "Your egg will be added to your Bag.";
@@ -241,19 +246,18 @@ function renderWallet() {
     return item;
   }));
 }
-get("buy-egg").onclick = () => {
-  const bought = updateWallet(latest => {
+get("buy-egg").onclick = async () => {
+  const bought = await updateStudyWallet(latest => {
     if (latest.coins < eggPrice) return false;
     latest.coins -= eggPrice;
     latest.eggs++;
   });
   if (bought) set("shop-message", "Egg purchased. You can hatch it in your Bag.");
 };
-get("hatch-egg").onclick = () => {
-  let index;
-  const hatched = updateWallet(latest => {
+get("hatch-egg").onclick = async () => {
+  const index = Math.floor(Math.random() * kittens.length);
+  const hatched = await updateStudyWallet(latest => {
     if (!latest.eggs) return false;
-    index = Math.floor(Math.random() * kittens.length);
     latest.eggs--;
     latest.owned[index]++;
   });
@@ -479,6 +483,7 @@ function quizView(view) {
   for (const id of ["setup", "play", "result"]) show(id, id === view);
 }
 function startRound() {
+  if (cloudAccount && (!cloudAccount.progress || accountBusy)) return;
   const names = selectedCategories();
   if (names.length < 2) {
     quizView("setup");
@@ -526,7 +531,7 @@ function renderQuestion() {
   get("play").scrollIntoView({block:"start"});
 }
 function submitAnswer(target, selected) {
-  if (round.locked) return;
+  if (round.locked || round.saving) return;
   round.locked = true;
   round.answered++;
   const correct = target.meaning === selected.meaning;
@@ -555,8 +560,21 @@ function submitAnswer(target, selected) {
   next.focus({preventScroll:true});
   feedback.scrollIntoView({block:"nearest"});
 }
-function finishRound() {
-  recordAttempt();
+async function finishRound() {
+  const finishing = round;
+  if (!finishing || finishing.saving) return;
+  if (cloudAccount) {
+    finishing.saving = true;
+    const saved = await accountAttempt();
+    finishing.saving = false;
+    if (round !== finishing) return;
+    if (!saved) {
+      set("feedback", "Could not save this round. Select End round to try again.");
+      get("feedback").className = "feedback section-gap bad";
+      show("feedback", true);
+      return;
+    }
+  } else recordAttempt();
   quizView("result");
   const {correct, answered, mistakes, deck} = round;
   renderScoreArt(correct, answered, deck.length);
@@ -596,7 +614,7 @@ get("retry").onclick = startRound;
 get("change-settings").onclick = () => { quizView("setup"); get("select-all").focus(); };
 get("end").onclick = finishRound;
 get("next-question").onclick = () => {
-  if (!round.locked) return;
+  if (!round || !round.locked || round.saving) return;
   if (round.index + 1 === round.deck.length) finishRound();
   else { round.index++; renderQuestion(); }
 };
@@ -628,10 +646,9 @@ function refreshStudy() {
   updateSelection();
   updateLibraryCount();
 }
-function chooseMajor(value) {
+function applyMajor(value) {
   const changed = major !== value;
   major = value;
-  try { localStorage.setItem(majorKey, value); } catch {}
   set("change-major", value === "english" ? "English major · A1–C2" : "Other majors · A1–B2");
   if (changed) {
     round = undefined;
@@ -641,6 +658,17 @@ function chooseMajor(value) {
   const dialog = get("major-dialog");
   if (dialog.open) dialog.close();
   get("change-major").focus();
+}
+function chooseMajor(value) {
+  if (cloudAccount) {
+    if (!cloudAccount.progress) { applyMajor(value); return; }
+    void saveCloudProgress(progress => { progress.major = value; }).then(result => {
+      if (result.saved) applyMajor(value);
+    });
+    return;
+  }
+  try { localStorage.setItem(majorKey, value); } catch {}
+  applyMajor(value);
 }
 function openMajorDialog() {
   show("major-cancel", Boolean(major));
@@ -655,6 +683,181 @@ get("major-dialog").oncancel = event => { if (!major) event.preventDefault(); };
 refreshStudy();
 if (major) chooseMajor(major);
 else openMajorDialog();
+function guestProgress() {
+  let guestWallet = emptyWallet();
+  let guestAttempts = [];
+  let guestMajor = null;
+  try { guestWallet = readWallet(); } catch {}
+  try {
+    const saved = JSON.parse(localStorage.getItem(historyKey) || "[]");
+    if (Array.isArray(saved)) guestAttempts = saved;
+    const preference = localStorage.getItem(majorKey);
+    if (preference === "english" || preference === "other") guestMajor = preference;
+  } catch {}
+  return {wallet: guestWallet, attempts: guestAttempts, major: guestMajor};
+}
+function emptyProgress() {
+  return {wallet: emptyWallet(), attempts: [], major: null};
+}
+function hasGameProgress(progress) {
+  return progress.attempts.length > 0 || progress.wallet.coins > 0 || progress.wallet.eggs > 0 ||
+    progress.wallet.owned.some(count => count > 0) || Object.keys(progress.wallet.earnedByDay || {}).length > 0;
+}
+function showAccountStatus(message) { set("google-account-status", message); }
+function applyAccountProgress(progress) {
+  wallet = progress.wallet;
+  attempts = progress.attempts;
+  walletAvailable = true;
+  if (progress.major && progress.major !== major && get("play").hidden) applyMajor(progress.major);
+  renderWallet();
+  if (!get("history").hidden) renderHistory();
+}
+function showCloudControls() {
+  const context = cloudAccount;
+  show("google-sync", Boolean(context));
+  show("google-import", Boolean(context?.progress && !hasGameProgress(context.progress) && hasGameProgress(guestProgress())));
+  get("google-import").disabled = accountBusy;
+  get("google-sync").disabled = accountBusy;
+  get("google-sign-out").disabled = accountBusy;
+}
+async function fetchCloudRow(context) {
+  const {data, error} = await context.client.from("vocabulary_game_saves").select("progress,revision")
+    .eq("user_id", context.id).maybeSingle();
+  if (error) throw error;
+  return data;
+}
+async function loadCloudProgress(context = cloudAccount) {
+  if (!context || accountBusy) return;
+  accountBusy = true;
+  showAccountStatus("Loading account progress…");
+  showCloudControls();
+  renderWallet();
+  try {
+    const row = await fetchCloudRow(context);
+    if (cloudAccount !== context) return;
+    context.progress = row?.progress || emptyProgress();
+    applyAccountProgress(context.progress);
+    showAccountStatus("Signed in with Google · Progress synced");
+  } catch {
+    if (cloudAccount !== context) return;
+    showAccountStatus("Could not load account progress. Select Sync now to retry.");
+  } finally {
+    if (cloudAccount === context) {
+      accountBusy = false;
+      showCloudControls();
+      renderWallet();
+    }
+  }
+}
+async function saveCloudProgress(action) {
+  const context = cloudAccount;
+  if (!context || accountBusy) return {saved: false};
+  accountBusy = true;
+  showCloudControls();
+  renderWallet();
+  showAccountStatus("Saving account progress…");
+  try {
+    for (let retry = 0; retry < 5; retry++) {
+      const row = await fetchCloudRow(context);
+      if (cloudAccount !== context) return {saved: false};
+      const progress = row?.progress || emptyProgress();
+      const value = action(progress);
+      if (value === false) {
+        context.progress = progress;
+        applyAccountProgress(progress);
+        showAccountStatus("Signed in with Google · Progress synced");
+        return {saved: true, applied: false};
+      }
+      const table = context.client.from("vocabulary_game_saves");
+      const request = row ?
+        table.update({progress, revision: row.revision + 1}).eq("user_id", context.id).eq("revision", row.revision) :
+        table.insert({user_id: context.id, progress});
+      const {data, error} = await request.select("progress,revision").maybeSingle();
+      if (cloudAccount !== context) return {saved: false};
+      if (error && !(!row && error.code === "23505")) throw error;
+      if (!data) continue;
+      context.progress = data.progress;
+      applyAccountProgress(context.progress);
+      showAccountStatus("Signed in with Google · Progress synced");
+      return {saved: true, applied: true, value};
+    }
+    throw new Error("Concurrent updates did not settle");
+  } catch {
+    if (cloudAccount === context) showAccountStatus("Could not save account progress. Check your connection and try again.");
+    return {saved: false};
+  } finally {
+    if (cloudAccount === context) {
+      accountBusy = false;
+      showCloudControls();
+      renderWallet();
+    }
+  }
+}
+function useAccount(client, session) {
+  const id = session?.user?.id;
+  if (id && cloudAccount?.id === id) return;
+  if (!id && !cloudAccount) return;
+  accountBusy = false;
+  round = undefined;
+  quizView("setup");
+  show("hatch-result", false);
+  if (id) {
+    cloudAccount = {client, id, progress: null};
+    wallet = emptyWallet();
+    attempts = [];
+    if (!get("history").hidden) renderHistory();
+    void loadCloudProgress();
+  } else {
+    cloudAccount = null;
+    const guest = guestProgress();
+    applyAccountProgress(guest);
+    showAccountStatus("Playing as a guest");
+  }
+  showCloudControls();
+}
+function updateStudyWallet(action) {
+  if (!cloudAccount) return updateWallet(action);
+  if (!cloudAccount.progress) return Promise.resolve(false);
+  return saveCloudProgress(progress => action(progress.wallet)).then(result => result.saved && result.applied);
+}
+function accountAttempt() {
+  const pending = round;
+  if (!pending.answered || pending.recorded) return Promise.resolve(true);
+  if (!cloudAccount.progress) return Promise.resolve(false);
+  pending.accountAttemptId ??= crypto.randomUUID();
+  const attempt = {
+    id: pending.accountAttemptId, timestamp: Date.now(), correct: pending.correct,
+    answered: pending.answered, total: pending.deck.length,
+    categories: [...pending.categoryScores].map(([name, score]) => ({name, ...score})),
+  };
+  const award = medalFor(scorePercent(attempt.correct, attempt.answered));
+  const day = localDayKey();
+  return saveCloudProgress(progress => {
+    const savedAttempt = progress.attempts.find(entry => entry.id === attempt.id);
+    if (savedAttempt) return savedAttempt.coinReward || null;
+    const reward = award ? addDailyCoins(progress.wallet, award.coins, day) : null;
+    progress.attempts.push({...attempt, coinReward: reward});
+    progress.major ??= major;
+    return reward;
+  }).then(result => {
+    if (result.saved) {
+      pending.recorded = true;
+      pending.coinReward = result.value;
+    }
+    return result.saved;
+  });
+}
+get("google-sync").onclick = () => loadCloudProgress();
+get("google-import").onclick = async () => {
+  const guest = guestProgress();
+  const result = await saveCloudProgress(progress => {
+    if (hasGameProgress(progress)) return false;
+    progress.wallet = guest.wallet;
+    progress.attempts = guest.attempts;
+    progress.major = guest.major || progress.major;
+  });
+  if (result.saved && result.applied) showAccountStatus("This browser's progress was copied to your Google account.");
+};
 function enableGoogleAccount() {
   const config = JSON.parse(get("account-config").textContent);
   if (location.protocol !== "https:" || !config.projectUrl || !config.publishableKey) return;
@@ -682,7 +885,8 @@ function enableGoogleAccount() {
       show("google-sign-out", Boolean(session));
       signIn.disabled = false;
       signOut.disabled = false;
-      status(session ? "Signed in with Google. Game progress is stored on this browser." : "Playing as a guest");
+      if (!session && !cloudAccount) status("Playing as a guest");
+      queueMicrotask(() => useAccount(client, session));
     });
     signIn.onclick = async () => {
       signIn.disabled = true;
